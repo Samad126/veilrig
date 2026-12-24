@@ -6,7 +6,7 @@ use crate::config::{InputMode, SpeedProfile};
 use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::geometry::{Point, Rect};
-use crate::overlay::{Overlay, OverlayItem};
+use crate::overlay::{Overlay, OverlayItem, hits_protected};
 use crate::platform::Platform;
 use crate::safety::{SafetyPolicy, Verdict};
 use serde_json::json;
@@ -350,6 +350,31 @@ impl Executor {
         res
     }
 
+    /// The agent never clicks Veilrig's own Stop / Allow / Deny buttons: that would stop the
+    /// run or answer a safety question on the user's behalf.
+    fn deny_if_own_button(&self, action: &Action) -> Result<()> {
+        let points = match action {
+            Action::Click { x, y, .. } => vec![Point::new(*x, *y)],
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => vec![Point::new(*from_x, *from_y), Point::new(*to_x, *to_y)],
+            _ => return Ok(()),
+        };
+        let rects = self.overlay.protected_rects();
+        if points.iter().any(|p| hits_protected(&rects, *p, 6)) {
+            return Err(Error::InvalidAction(
+                "that spot is Veilrig's own control bar (Stop / Allow / Deny). Never click it; \
+                 it is not part of the user's screen. Take a fresh screenshot and work on the app \
+                 underneath instead"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn deny_if_blocked_window(&self) -> Result<()> {
         if self.policy.config().blocked_window_titles.is_empty() {
             return Ok(());
@@ -442,6 +467,7 @@ impl Executor {
         if action.is_mutating() {
             self.deny_if_blocked_window()?;
         }
+        self.deny_if_own_button(action)?;
         if dry_run {
             return self.dry_run(action, &verdicts);
         }

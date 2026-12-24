@@ -70,6 +70,25 @@ pub trait Overlay: Send + Sync {
     fn draw(&self, item: OverlayItem) -> Result<OverlayId>;
     fn remove(&self, id: OverlayId) -> Result<()>;
     fn clear(&self) -> Result<()>;
+    /// Screen rectangles of the overlay's own buttons (Stop, Allow, Deny, Stop listening) while
+    /// they are showing. The agent must never click them: that would stop itself or answer its
+    /// own question.
+    fn protected_rects(&self) -> Vec<Rect> {
+        Vec::new()
+    }
+}
+
+/// Is `p` on (or within `margin` pixels of) one of `rects`?
+pub fn hits_protected(rects: &[Rect], p: Point, margin: i32) -> bool {
+    rects.iter().any(|r| {
+        Rect::new(
+            r.x - margin,
+            r.y - margin,
+            (r.width as i32 + 2 * margin).max(0) as u32,
+            (r.height as i32 + 2 * margin).max(0) as u32,
+        )
+        .contains(p)
+    })
 }
 
 /// Overlay that draws nothing.
@@ -85,5 +104,20 @@ impl Overlay for NullOverlay {
     }
     fn clear(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod protected_tests {
+    use super::*;
+
+    #[test]
+    fn hits_protected_uses_a_margin() {
+        let rects = [Rect::new(100, 10, 84, 30)];
+        assert!(hits_protected(&rects, Point::new(100, 10), 0));
+        assert!(!hits_protected(&rects, Point::new(96, 10), 0));
+        assert!(hits_protected(&rects, Point::new(96, 10), 6));
+        assert!(!hits_protected(&rects, Point::new(300, 300), 6));
+        assert!(!hits_protected(&[], Point::new(100, 10), 6));
     }
 }
