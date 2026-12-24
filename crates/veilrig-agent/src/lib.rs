@@ -11,7 +11,7 @@ mod sampler;
 mod session;
 
 pub use coords::Scale;
-pub use history::{prune_images, push_user};
+pub use history::{StuckGuard, prune_images, push_user};
 pub use sampler::{Sample, Sampler};
 pub use session::{Session, SessionResult};
 
@@ -41,6 +41,8 @@ use veilrig_core::{Error, Result};
 /// Cursor drift (pixels) between our actions that we treat as the human grabbing the mouse.
 const TAKEOVER_PX: i32 = 40;
 const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+/// Zoomed-in screenshots are enlarged to at least this many pixels on their longest side.
+const CROP_MIN_SIDE: u32 = 640;
 
 #[derive(Debug, Clone, Default)]
 pub struct StartOptions {
@@ -439,7 +441,14 @@ impl Runner {
                     None => {
                         let frame = ex.capture(region)?;
                         let real = (frame.width, frame.height);
-                        (frame.downscale(max_side), real)
+                        let shown = frame.downscale(max_side);
+                        // A zoomed crop is for reading detail: enlarge it so it is legible.
+                        let shown = if whole_view {
+                            shown
+                        } else {
+                            shown.upscale_to(CROP_MIN_SIDE, 6)
+                        };
+                        (shown, real)
                     }
                 };
                 let (img, plain_img) = match with_grid {
@@ -957,6 +966,7 @@ impl Runner {
             tools.retain(|t| !matches!(t.name.as_str(), "press_control" | "set_text"));
         }
         let mut failures = 0u32;
+        let mut stuck = StuckGuard::default();
 
         for _turn in 0..self.max_steps {
             if let Some(r) = self.wait_while_paused().await {
@@ -1178,6 +1188,18 @@ impl Runner {
                 }
                 let feedback_started = std::time::Instant::now();
                 let (img, changed, _) = self.observe(None).await?;
+                let key = uses.iter().rev().find_map(|u| match u {
+                    ContentBlock::ToolUse { name, input, .. }
+                        if matches!(
+                            name.as_str(),
+                            "click" | "drag" | "key" | "type" | "scroll" | "press_control"
+                        ) =>
+                    {
+                        Some(format!("{name} {input}"))
+                    }
+                    _ => None,
+                });
+                let nudge = stuck.record(key, changed);
                 if changed {
                     user_blocks.push(ContentBlock::text(format!(
                         "Current screen ({}x{}):",
@@ -1187,6 +1209,9 @@ impl Runner {
                     user_blocks.extend(self.controls_note().await);
                 } else {
                     user_blocks.push(ContentBlock::text("(the screen has not changed)"));
+                }
+                if let Some(n) = nudge {
+                    user_blocks.push(ContentBlock::text(n));
                 }
                 self.flush_rows(
                     Some(app_response_ms),
