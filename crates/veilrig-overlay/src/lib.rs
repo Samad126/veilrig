@@ -157,6 +157,9 @@ impl Overlay for NativeOverlay {
     fn remove(&self, id: OverlayId) -> Result<()> {
         self.send(Cmd::Remove(id))
     }
+    fn protected_rects(&self) -> Vec<veilrig_core::geometry::Rect> {
+        self.bar.protected_rects()
+    }
     fn clear(&self) -> Result<()> {
         self.cursor.hide();
         self.bar.set_text("");

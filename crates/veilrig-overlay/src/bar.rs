@@ -71,6 +71,14 @@ pub fn position_on(monitor: Rect) -> (i32, i32) {
     )
 }
 
+/// Window-relative rectangles moved to where the bar window sits on screen.
+fn screen_rects(rects: &[Rect], origin: (i32, i32)) -> Vec<Rect> {
+    rects
+        .iter()
+        .map(|r| Rect::new(r.x + origin.0, r.y + origin.1, r.width, r.height))
+        .collect()
+}
+
 fn paint(c: Color) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color_rgba8(c.0, c.1, c.2, 255);
@@ -340,6 +348,8 @@ enum Cmd {
 
 pub struct TopBar {
     tx: Sender<Cmd>,
+    /// Screen rectangles of the buttons showing right now (the agent must not click them).
+    guard: Arc<Mutex<Vec<Rect>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -352,18 +362,26 @@ impl TopBar {
     ) -> Result<Self> {
         let surf = Surface::new(display, W, MAX_H, true)?;
         let (tx, rx) = mpsc::channel();
+        let guard: Arc<Mutex<Vec<Rect>>> = Arc::default();
+        let run_guard = guard.clone();
         let thread = std::thread::Builder::new()
             .name("veilrig-top-bar".into())
             .spawn(move || {
-                if let Err(e) = run(surf, rx, on_stop, on_confirm, on_mute) {
+                if let Err(e) = run(surf, rx, on_stop, on_confirm, on_mute, run_guard) {
                     tracing::error!("top bar stopped: {e}");
                 }
             })
             .map_err(veilrig_core::Error::platform)?;
         Ok(Self {
             tx,
+            guard,
             thread: Some(thread),
         })
+    }
+
+    /// Where the bar's buttons are on screen right now (empty while the bar is hidden).
+    pub fn protected_rects(&self) -> Vec<Rect> {
+        self.guard.lock().unwrap().clone()
     }
 
     pub fn set_text(&self, t: impl Into<String>) {
@@ -410,6 +428,7 @@ fn run(
     on_stop: Arc<Mutex<Option<StopCallback>>>,
     on_confirm: Arc<Mutex<Option<ConfirmCallback>>>,
     on_mute: Arc<Mutex<Option<MuteCallback>>>,
+    guard: Arc<Mutex<Vec<Rect>>>,
 ) -> Result<()> {
     let mut st = BarState::default();
     let mut placed: Option<Rect> = None;
@@ -489,10 +508,10 @@ fn run(
                 let pulse = (started.elapsed().as_secs_f32() * 1.1) % 1.0;
                 surf.present(&render(&st, pulse))?;
                 let reply_rect = Rect::new(0, 0, W, st.height());
-                surf.set_input(&if st.prompt.is_some() {
+                let buttons = if st.prompt.is_some() {
                     vec![deny_rect(), allow_rect()]
                 } else if st.reply_lines().is_some() {
-                    vec![reply_rect] // a click anywhere on the answer dismisses it
+                    vec![] // a click on the answer only dismisses it: harmless
                 } else {
                     let mut r = vec![];
                     if st.stop {
@@ -502,10 +521,17 @@ fn run(
                         r.push(mic_rect(st.stop));
                     }
                     r
-                })?;
+                };
+                *guard.lock().unwrap() = screen_rects(&buttons, pos);
+                if buttons.is_empty() && st.prompt.is_none() && st.reply_lines().is_some() {
+                    surf.set_input(&[reply_rect])?; // a click anywhere on the answer dismisses it
+                } else {
+                    surf.set_input(&buttons)?;
+                }
                 surf.show()?;
                 was_visible = true;
             } else {
+                guard.lock().unwrap().clear();
                 surf.hide()?;
                 // Forget the monitor only after the bar has really been shown and is now going
                 // away; a placement that arrives *before* the first text must survive.
@@ -557,6 +583,14 @@ mod tests {
     fn px(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * pm.width() + x) * 4) as usize;
         pm.data()[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn button_rects_move_to_screen_coordinates() {
+        let r = screen_rects(&[stop_rect()], (1000, 12));
+        assert_eq!(r[0].x, 1000 + stop_rect().x);
+        assert_eq!(r[0].y, 12 + stop_rect().y);
+        assert_eq!(r[0].width, stop_rect().width);
     }
 
     #[test]

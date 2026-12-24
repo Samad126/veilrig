@@ -157,6 +157,49 @@ impl Frame {
         }
     }
 
+    /// Enlarge (bilinear) so the longest side is at least `min_side`, by at most `max_factor`.
+    /// Zoomed-in crops of small interface parts are unreadable to a model at their native size.
+    /// Returns self unchanged if already big enough.
+    pub fn upscale_to(&self, min_side: u32, max_factor: u32) -> Frame {
+        let longest = self.width.max(self.height);
+        if min_side == 0 || longest == 0 || longest >= min_side {
+            return self.clone();
+        }
+        let f = (min_side as f64 / longest as f64).min(max_factor.max(1) as f64);
+        let nw = ((self.width as f64 * f).round() as u32).max(1);
+        let nh = ((self.height as f64 * f).round() as u32).max(1);
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            let fy = ((y as f64 + 0.5) / f - 0.5).clamp(0.0, (self.height - 1) as f64);
+            let y0 = fy.floor() as u32;
+            let y1 = (y0 + 1).min(self.height - 1);
+            let ty = fy - y0 as f64;
+            for x in 0..nw {
+                let fx = ((x as f64 + 0.5) / f - 0.5).clamp(0.0, (self.width - 1) as f64);
+                let x0 = fx.floor() as u32;
+                let x1 = (x0 + 1).min(self.width - 1);
+                let tx = fx - x0 as f64;
+                let (a, b, c, d) = (
+                    self.pixel(x0, y0),
+                    self.pixel(x1, y0),
+                    self.pixel(x0, y1),
+                    self.pixel(x1, y1),
+                );
+                let o = ((y * nw + x) * 4) as usize;
+                for k in 0..4 {
+                    let top = a[k] as f64 * (1.0 - tx) + b[k] as f64 * tx;
+                    let bot = c[k] as f64 * (1.0 - tx) + d[k] as f64 * tx;
+                    out[o + k] = (top * (1.0 - ty) + bot * ty).round() as u8;
+                }
+            }
+        }
+        Frame {
+            width: nw,
+            height: nh,
+            rgba: out,
+        }
+    }
+
     /// Blend `rgb` over one pixel with `alpha` (0-255); out-of-range coordinates are ignored.
     fn blend(&mut self, x: i64, y: i64, rgb: [u8; 3], alpha: u32) {
         if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
@@ -381,6 +424,28 @@ mod tests {
                 .bytes()
                 .unwrap()
                 .starts_with(&[0xFF, 0xD8])
+        );
+    }
+
+    #[test]
+    fn upscale_enlarges_small_crops_and_keeps_big_ones() {
+        let f = Frame::solid(90, 180, [10, 20, 30, 255]);
+        let up = f.upscale_to(640, 6);
+        assert_eq!(up.height, 640);
+        assert_eq!(up.width, (90.0f64 * 640.0 / 180.0).round() as u32);
+        assert_eq!(up.pixel(5, 5), [10, 20, 30, 255]);
+        // The enlargement is capped, and big frames are untouched.
+        assert_eq!(
+            Frame::solid(10, 10, [0, 0, 0, 255])
+                .upscale_to(640, 4)
+                .width,
+            40
+        );
+        assert_eq!(
+            Frame::solid(800, 600, [0, 0, 0, 255])
+                .upscale_to(640, 6)
+                .width,
+            800
         );
     }
 }

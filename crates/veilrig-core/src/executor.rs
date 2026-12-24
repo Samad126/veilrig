@@ -6,7 +6,7 @@ use crate::config::{InputMode, SpeedProfile};
 use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::geometry::{Point, Rect};
-use crate::overlay::{Overlay, OverlayItem};
+use crate::overlay::{Overlay, OverlayItem, hits_protected};
 use crate::platform::Platform;
 use crate::safety::{SafetyPolicy, Verdict};
 use serde_json::json;
@@ -57,6 +57,24 @@ pub struct Executor {
     click_times: Mutex<VecDeque<Instant>>,
     /// The controls last listed for the model; `press_control n` refers to this list.
     controls: Mutex<Vec<A11yNode>>,
+}
+
+/// Pause between the move events of a drag.
+const DRAG_STEP_MS: u64 = 8;
+
+/// Points a drag passes through, ending exactly on `to`: about one every 10 px, 6 to 80 steps.
+fn drag_points(from: Point, to: Point) -> Vec<Point> {
+    let dist = (((to.x - from.x) as f64).hypot((to.y - from.y) as f64)).max(0.0);
+    let steps = ((dist / 10.0).ceil() as usize).clamp(6, 80);
+    (1..=steps)
+        .map(|i| {
+            let t = i as f64 / steps as f64;
+            Point::new(
+                (from.x as f64 + (to.x - from.x) as f64 * t).round() as i32,
+                (from.y as f64 + (to.y - from.y) as f64 * t).round() as i32,
+            )
+        })
+        .collect()
 }
 
 impl Executor {
@@ -289,6 +307,21 @@ impl Executor {
         let _ = self.overlay.draw(OverlayItem::Cursor { at: p });
     }
 
+    /// Move with the button held, through many small steps whatever the speed profile says.
+    /// Canvas and drawing apps only draw from a stream of move events; one jump leaves no mark.
+    fn drag_path(&self, from: Point, to: Point) -> Result<()> {
+        let pts = drag_points(from, to);
+        for (i, p) in pts.iter().enumerate() {
+            self.check_stop()?;
+            self.platform.mouse_move(*p)?;
+            if i + 1 < pts.len() {
+                std::thread::sleep(Duration::from_millis(DRAG_STEP_MS));
+            }
+        }
+        // Let the app see the last position before the button goes up.
+        self.sleep(Duration::from_millis(30))
+    }
+
     fn move_smooth(&self, to: Point) -> Result<()> {
         let ms = if self.mouse_speed <= 0.0 {
             0
@@ -348,6 +381,31 @@ impl Executor {
             let _ = self.platform.key(m, false);
         }
         res
+    }
+
+    /// The agent never clicks Veilrig's own Stop / Allow / Deny buttons: that would stop the
+    /// run or answer a safety question on the user's behalf.
+    fn deny_if_own_button(&self, action: &Action) -> Result<()> {
+        let points = match action {
+            Action::Click { x, y, .. } => vec![Point::new(*x, *y)],
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => vec![Point::new(*from_x, *from_y), Point::new(*to_x, *to_y)],
+            _ => return Ok(()),
+        };
+        let rects = self.overlay.protected_rects();
+        if points.iter().any(|p| hits_protected(&rects, *p, 6)) {
+            return Err(Error::InvalidAction(
+                "that spot is Veilrig's own control bar (Stop / Allow / Deny). Never click it; \
+                 it is not part of the user's screen. Take a fresh screenshot and work on the app \
+                 underneath instead"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn deny_if_blocked_window(&self) -> Result<()> {
@@ -442,6 +500,7 @@ impl Executor {
         if action.is_mutating() {
             self.deny_if_blocked_window()?;
         }
+        self.deny_if_own_button(action)?;
         if dry_run {
             return self.dry_run(action, &verdicts);
         }
@@ -496,9 +555,9 @@ impl Executor {
                 self.show_cursor(Point::new(*from_x, *from_y));
                 self.move_smooth(Point::new(*from_x, *from_y))?;
                 self.platform.mouse_button(MouseButton::Left, true)?;
-                let res = self.sleep(Duration::from_millis(30)).and_then(|_| {
+                let res = self.sleep(Duration::from_millis(50)).and_then(|_| {
                     self.show_cursor(Point::new(*to_x, *to_y));
-                    self.move_smooth(Point::new(*to_x, *to_y))
+                    self.drag_path(Point::new(*from_x, *from_y), Point::new(*to_x, *to_y))
                 });
                 self.platform.mouse_button(MouseButton::Left, false)?;
                 res?;
@@ -694,5 +753,24 @@ impl Executor {
             prev = cur;
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    #[test]
+    fn drag_passes_through_many_points_and_ends_on_target() {
+        let pts = drag_points(Point::new(100, 100), Point::new(400, 100));
+        assert_eq!(pts.len(), 30);
+        assert_eq!(*pts.last().unwrap(), Point::new(400, 100));
+        assert!(pts.windows(2).all(|w| w[1].x > w[0].x));
+    }
+
+    #[test]
+    fn tiny_and_huge_drags_are_bounded() {
+        assert_eq!(drag_points(Point::new(5, 5), Point::new(5, 5)).len(), 6);
+        assert_eq!(drag_points(Point::new(0, 0), Point::new(5000, 0)).len(), 80);
     }
 }
